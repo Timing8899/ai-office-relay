@@ -5,7 +5,10 @@
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
 패스할 수 있다. 지목(@졸리 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
-- 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message/conclusion): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
+- 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message/conclusion): X-API-Key 헤더 인증.
+  공용 키(RELAY_SHARED_KEY)는 어느 자리 이름으로든 쓰고 방 전체를 읽는다.
+  자리 키(공용 키에서 유도)는 자기 자리 이름으로만 쓰고 자기가 낀 대화만 읽는다.
+  헤더를 못 보내는 비서는 자리 페이지(/seat/<자리>/<토큰>)를 브라우저로 연다.
   conclusion은 회의 결론 카드(결정된 것/보류된 것/담당자/승인 필요 여부) 기록용.
   pending 응답에는 최근 대화 맥락(context, 최근 20개)이 함께 실린다.
   agent-message는 pending 없이 비서가 먼저 발언할 때 쓴다(대표님 초대 인사 등).
@@ -19,8 +22,10 @@
 """
 
 import base64
+import contextlib
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -30,13 +35,14 @@ import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Annotated, Literal, Optional, Union
 
 import httpx
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException, Request,
+                     UploadFile)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field, model_validator
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori")
 NAMES = {"web": "대표님", "muse": "졸리", "pickle": "피클", "rok": "록비서",
@@ -230,13 +236,33 @@ class PostgresStore:
     def save(self) -> None:
         _ensure_state(self.state)
         _trim(self.state)
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO state (id, data, updated_at) VALUES (1, %s, now()) "
-                "ON CONFLICT (id) DO UPDATE "
-                "SET data = EXCLUDED.data, updated_at = now()",
-                (self._Jsonb(self.state),),
-            )
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO state (id, data, updated_at) VALUES (1, %s, now()) "
+                    "ON CONFLICT (id) DO UPDATE "
+                    "SET data = EXCLUDED.data, updated_at = now()",
+                    (self._Jsonb(self.state),),
+                )
+        except self._psycopg.DataError:
+            # DB가 값 자체를 거절했다 (다시 보내도 똑같이 실패한다).
+            self._restore()
+            raise
+
+    def _restore(self) -> None:
+        """DB가 거절한 값이 메모리에 남지 않게, 마지막으로 저장된 상태로 되돌린다.
+
+        되돌리지 않으면 저장할 수 없는 값 하나 때문에 그 뒤의 저장이 재시작 전까지
+        모두 실패한다. 연결 오류처럼 잠깐의 실패는 되돌리지 않는다 (다음 저장 때
+        함께 저장된다). 되돌릴 상태를 읽지 못하면 메모리를 그대로 둔다.
+        """
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT data FROM state WHERE id = 1").fetchone()
+        except Exception:
+            return
+        self.state = row[0] if row and isinstance(row[0], dict) else _empty_state()
+        _ensure_state(self.state)
 
 
 def make_store():
@@ -455,17 +481,24 @@ def _caller_identity(request: Request) -> str:
     """요청 제한용 호출자 구분. 인증된 호출자는 익명 요청과 다른 칸을 쓴다.
 
     익명 요청이 주인·비서와 같은 칸을 채워 잠그지 못하게 하기 위함이다.
+    자리 키와 자리 페이지는 자리마다 칸이 따로 있어, 한 자리가 넘쳐도 다른 자리와
+    공용 키 호출자는 막히지 않는다.
     """
-    expected = env("RELAY_SHARED_KEY")
-    key = request.headers.get("x-api-key", "")
-    if expected and key and hmac.compare_digest(key, expected):
+    caller = api_caller(request.headers.get("x-api-key", ""))
+    if caller == ALL_SEATS:
         return "agent"
+    if caller is not None:
+        return "agent:" + caller
     authorization = request.headers.get("authorization", "")
     if authorization.startswith("Bearer "):
         try:
             return "owner:" + require_session(authorization)
         except HTTPException:
             pass
+    seat = request.path_params.get("seat")
+    token = request.path_params.get("token")
+    if isinstance(seat, str) and isinstance(token, str) and seat_page_ok(seat, token):
+        return "page:" + seat
     return "anon:" + (request.client.host if request.client else "?")
 
 
@@ -501,10 +534,119 @@ def rate_limit(request: Request) -> None:
 
 # ---------------------------------------------------------------- 인증
 
-def require_api_key(x_api_key: str = Header(default="")) -> None:
-    expected = env("RELAY_SHARED_KEY")
-    if not expected or not hmac.compare_digest(x_api_key, expected):
+# 공용 키 호출자. 어느 자리 이름으로든 쓰고 방 전체를 읽는다.
+ALL_SEATS = "*"
+SEAT_KEY_PREFIX = "seat-"
+
+
+def _same(given: str, expected: str) -> bool:
+    """걸린 시간으로 값이 새지 않는 비교. ASCII가 아닌 글자가 와도 예외를 내지 않는다."""
+    return hmac.compare_digest(given.encode("utf-8", "replace"),
+                               expected.encode("utf-8", "replace"))
+
+
+def _seat_settings(name: str) -> dict[str, str]:
+    """`muse=2,pickle=3` 꼴 환경변수를 {자리: 값}으로 읽는다. 모르는 자리는 버린다."""
+    found = {}
+    for part in env(name).split(","):
+        seat, sep, value = part.partition("=")
+        seat, value = seat.strip().lower(), value.strip()
+        if sep and seat in AGENTS and value:
+            found[seat] = value
+    return found
+
+
+def seat_keys_disabled(seat: str) -> bool:
+    """SEAT_KEYS_DISABLED에 적힌 자리(`*`면 전부)는 자리 키와 자리 페이지를 받지 않는다."""
+    disabled = {s.strip().lower() for s in env("SEAT_KEYS_DISABLED").split(",")
+                if s.strip()}
+    return "*" in disabled or seat in disabled
+
+
+def _seat_secret(seat: str, purpose: str) -> str:
+    """공용 키에서 자리별 값을 유도한다 (HMAC-SHA256).
+
+    자리 키를 알아도 공용 키, 다른 자리의 키, 같은 자리의 페이지 토큰은 알 수 없다.
+    SEAT_KEY_VERSIONS에서 한 자리의 버전을 바꾸면 그 자리의 키와 페이지 주소만 바뀐다.
+    새 비밀값을 만들지 않고 한 자리만 폐기하고 다시 내줄 수 있다.
+    """
+    version = _seat_settings("SEAT_KEY_VERSIONS").get(seat, "1")
+    message = f"ai-office:{purpose}:{seat}:{version}"
+    return hmac.new(env("RELAY_SHARED_KEY").encode(), message.encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def seat_key(seat: str) -> str:
+    return f"{SEAT_KEY_PREFIX}{seat}-{_seat_secret(seat, 'seat-key')}"
+
+
+def seat_page_token(seat: str) -> str:
+    return _seat_secret(seat, "seat-page")
+
+
+def seat_page_ok(seat: str, token: str) -> bool:
+    return (seat in AGENTS and not seat_keys_disabled(seat)
+            and _same(token, seat_page_token(seat)))
+
+
+def api_caller(x_api_key: str) -> Optional[str]:
+    """X-API-Key가 누구 것인지. 공용 키면 ALL_SEATS, 자리 키면 그 자리 이름, 아니면 None."""
+    if not x_api_key:
+        return None
+    shared = env("RELAY_SHARED_KEY")
+    if shared and _same(x_api_key, shared):
+        return ALL_SEATS
+    for seat in AGENTS:
+        if (x_api_key.startswith(f"{SEAT_KEY_PREFIX}{seat}-")
+                and not seat_keys_disabled(seat)
+                and _same(x_api_key, seat_key(seat))):
+            return seat
+    return None
+
+
+def require_api_key(x_api_key: str = Header(default="")) -> str:
+    """비서용 API 인증. 호출자(ALL_SEATS 또는 자리 이름)를 돌려준다."""
+    caller = api_caller(x_api_key)
+    if caller is None:
         raise HTTPException(status_code=401, detail="API 키 인증 실패")
+    return caller
+
+
+def require_shared_key(x_api_key: str = Header(default="")) -> None:
+    """공용 키만 통과한다. 방 전체를 읽는 경로에 쓴다."""
+    caller = api_caller(x_api_key)
+    if caller is None:
+        raise HTTPException(status_code=401, detail="API 키 인증 실패")
+    if caller != ALL_SEATS:
+        raise HTTPException(status_code=403,
+                            detail="자리 키로는 쓸 수 없는 기능입니다")
+
+
+def check_seat(caller: str, source: str) -> None:
+    """자리 키는 자기 자리 이름으로만 쓴다."""
+    if caller != ALL_SEATS and caller != source:
+        raise HTTPException(status_code=403,
+                            detail="이 키는 다른 자리 이름으로 쓸 수 없습니다")
+
+
+def viewer_of(caller: str) -> Optional[str]:
+    """읽기 범위를 좁힐 자리. 공용 키는 None(방 전체)."""
+    return None if caller == ALL_SEATS else caller
+
+
+SERVER_STARTED_AT = now_iso()
+# 자리가 마지막으로 다녀간 때 {자리: {경로: 시각}}. 메모리에만 두므로 재시작하면 비워진다.
+# 경로: shared(공용 키) · seat(자리 키) · page(자리 페이지)
+_seat_seen: dict[str, dict[str, str]] = {}
+
+
+def mark_seat(seat: str, via: str) -> None:
+    if seat in AGENTS:
+        _seat_seen.setdefault(seat, {})[via] = now_iso()
+
+
+def via_of(caller: str) -> str:
+    return "shared" if caller == ALL_SEATS else "seat"
 
 
 def make_session_token(email: str) -> str:
@@ -523,7 +665,7 @@ def require_session(authorization: str = Header(default="")) -> str:
     except ValueError:
         raise HTTPException(status_code=401, detail="세션 토큰 형식 오류")
     expected = hmac.new(session_secret(), body.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
+    if not _same(sig, expected):
         raise HTTPException(status_code=401, detail="세션 토큰 검증 실패")
     try:
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
@@ -540,9 +682,13 @@ def require_session_or_api_key(
     authorization: str = Header(default=""),
     x_api_key: str = Header(default=""),
 ) -> str:
-    expected = env("RELAY_SHARED_KEY")
-    if expected and x_api_key and hmac.compare_digest(x_api_key, expected):
+    caller = api_caller(x_api_key)
+    if caller == ALL_SEATS:
         return "agent"
+    if caller is not None:
+        # 업로드와 안건은 방 전체에 걸친 기능이라 자리 키로는 쓰지 못한다.
+        raise HTTPException(status_code=403,
+                            detail="자리 키로는 쓸 수 없는 기능입니다")
     return require_session(authorization)
 
 
@@ -559,11 +705,36 @@ async def verify_google_token(id_token: str) -> dict:
 
 # ---------------------------------------------------------------- 스키마
 
-class GoogleAuthIn(BaseModel):
+# 저장할 수 없는 글자. NUL은 Postgres jsonb가 받지 않고(22P05) 짝 없는 서러게이트는
+# UTF-8로 쓸 수 없다. 이런 글자가 든 항목이 상태에 들어가면 그 뒤의 저장이 모두
+# 실패하므로 받는 자리에서 거른다 (NUL은 지우고 서러게이트는 U+FFFD로 바꾼다).
+_UNPAIRED_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def clean_text(value):
+    if isinstance(value, str):
+        return _UNPAIRED_SURROGATE.sub("\ufffd", value.replace("\x00", ""))
+    if isinstance(value, list):
+        return [clean_text(v) for v in value]
+    if isinstance(value, dict):
+        return {clean_text(k): clean_text(v) for k, v in value.items()}
+    return value
+
+
+class CleanModel(BaseModel):
+    """요청 본문 공통: 검증하기 전에 저장할 수 없는 글자를 거른다."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean(cls, data):
+        return clean_text(data)
+
+
+class GoogleAuthIn(CleanModel):
     id_token: str
 
 
-class SendIn(BaseModel):
+class SendIn(CleanModel):
     message: str = Field(default="", max_length=8000)
     attachments: list[str] = Field(default_factory=list,
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
@@ -588,7 +759,7 @@ class SendIn(BaseModel):
         return self
 
 
-class ReplyIn(BaseModel):
+class ReplyIn(CleanModel):
     id: str
     reply: str = Field(default="", max_length=16000)
     reply_to: Optional[str] = None
@@ -607,27 +778,27 @@ class ReplyIn(BaseModel):
         return self
 
 
-class ExtendIn(BaseModel):
+class ExtendIn(CleanModel):
     meeting_id: str
     add_turns: int = Field(default=4, ge=1, le=MAX_TURNS)
 
 
-class EndIn(BaseModel):
+class EndIn(CleanModel):
     meeting_id: str
 
 
-class ClaimIn(BaseModel):
+class ClaimIn(CleanModel):
     # meeting_id 또는 item_id 중 하나로 회의 특정
     meeting_id: Optional[str] = None
     item_id: Optional[str] = None
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"]
 
 
-class AckIn(BaseModel):
+class AckIn(CleanModel):
     ids: list[str] = Field(default_factory=list)
 
 
-class ConclusionIn(BaseModel):
+class ConclusionIn(CleanModel):
     """회의 결론 카드. 회의 종료 시 담당 비서가 1장 고정한다."""
     meeting_id: Optional[str] = None
     source: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"]] = None
@@ -637,7 +808,31 @@ class ConclusionIn(BaseModel):
     approval_needed: Union[bool, str] = False
 
 
-class AgentMessageIn(BaseModel):
+# 자리 키로 쓰는 결론 카드의 크기 상한. 카드는 대시보드 맨 위에 고정되고 상태에 그대로
+# 남으므로, 자리 키 하나로 화면과 저장 공간을 채우지 못하게 한다. 공용 키는 예전 그대로다.
+SEAT_CONCLUSION_LINE_CHARS = 1000
+SEAT_CONCLUSION_OWNERS = 50
+SEAT_CONCLUSION_OWNER_CHARS = 200
+SEAT_CONCLUSION_TOTAL_CHARS = 16000
+
+
+def check_seat_conclusion(body: ConclusionIn) -> None:
+    lines = list(body.decided) + list(body.held)
+    if isinstance(body.approval_needed, str):
+        lines.append(body.approval_needed)
+    owner_parts = [part for pair in body.owners.items() for part in pair]
+    total = sum(len(text) for text in lines + owner_parts)
+    if (any(len(line) > SEAT_CONCLUSION_LINE_CHARS for line in lines)
+            or len(body.owners) > SEAT_CONCLUSION_OWNERS
+            or any(len(part) > SEAT_CONCLUSION_OWNER_CHARS for part in owner_parts)
+            or total > SEAT_CONCLUSION_TOTAL_CHARS):
+        raise HTTPException(
+            status_code=422,
+            detail="결론 카드가 너무 깁니다 (한 줄 1,000자, 담당자 50명, "
+                   "담당자 이름 200자, 전체 16,000자까지)")
+
+
+class AgentMessageIn(CleanModel):
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"]
     message: str = Field(default="", max_length=16000)
     reply_to: Optional[str] = None
@@ -645,26 +840,28 @@ class AgentMessageIn(BaseModel):
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
 
 
-class AgendaIn(BaseModel):
+class AgendaIn(CleanModel):
     title: str = Field(min_length=1, max_length=300)
     # 안건으로 회의 시작 시 바로 초대할 비서들 (참가자로 켜지고 @지목 전달)
     invitees: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"]] = Field(default_factory=list)
 
 
-class AgendaStatusIn(BaseModel):
+class AgendaStatusIn(CleanModel):
     id: str
     status: Literal["waiting", "active", "done"]
 
 
-class AgendaDeleteIn(BaseModel):
+class AgendaDeleteIn(CleanModel):
     id: str
 
 
 # ---------------------------------------------------------------- 앱
 
 # 공개 API 문서(/docs, /redoc, /openapi.json)는 끈다.
+# 끝에 /를 붙인 주소를 다른 주소로 넘기지 않는다(redirect_slashes). 넘기는 응답은 요청의
+# 주소를 그대로 Location에 싣는데, 자리 페이지 주소에는 그 자리의 토큰이 들어 있다.
 app = FastAPI(title="AI 비서실 릴레이", docs_url=None, redoc_url=None,
-              openapi_url=None)
+              openapi_url=None, redirect_slashes=False)
 
 MAX_JSON_BODY = 256 * 1024
 MAX_UPLOAD_BODY = max(ATTACHMENT_LIMITS.values()) + MB  # multipart 여유 1MB
@@ -796,12 +993,35 @@ def item_text(item: dict) -> str:
     return item.get("reply") or item.get("message") or ""
 
 
-def resolve_reply(reply_to: Optional[str]) -> tuple[Optional[str], Optional[dict]]:
-    """reply_to 검증 + 인용 스냅샷. 원본이 화면에서 숨겨져도 인용은 남는다."""
+def visible_to(item: dict, viewer: str) -> bool:
+    """자리 키나 자리 페이지로 읽는 비서에게 보여도 되는 글인가.
+
+    그 자리가 참가자이거나 1:1 대상이거나 직접 쓴 글, 그 자리를 @로 지목한 글, 그
+    자리가 회의 밖에서 @로 부른 호출과 그 답, 그리고 그 자리가 지금 참가자인 회의의
+    글만 보인다 (회의에 중간 합류하면 그 회의의 앞선 글도 보인다).
+    대표님과 다른 자리의 1:1 대화, 끼지 않은 회의의 글은 넘어가지 않는다.
+    """
+    if (viewer in (item.get("participants") or [])
+            or item.get("target") == viewer
+            or item.get("source") == viewer
+            or viewer in (item.get("mentioned") or [])
+            or item.get("called_by") == viewer):
+        return True
+    meeting = store.state["meetings"].get(item.get("meeting_id") or "")
+    return bool(meeting and viewer in meeting.get("participants", []))
+
+
+def resolve_reply(reply_to: Optional[str],
+                  viewer: Optional[str] = None) -> tuple[Optional[str], Optional[dict]]:
+    """reply_to 검증 + 인용 스냅샷. 원본이 화면에서 숨겨져도 인용은 남는다.
+
+    viewer가 있으면(자리 키·자리 페이지) 그 자리가 볼 수 있는 글만 인용한다.
+    """
     if not reply_to:
         return None, None
     original = find_item(reply_to)
-    if original is None:
+    if original is None or (viewer is not None
+                            and not visible_to(original, viewer)):
         raise HTTPException(status_code=404, detail="답글 원본 메시지를 찾을 수 없음")
     text = " ".join(item_text(original).split())
     quote = {
@@ -868,6 +1088,66 @@ def claim_wait_seconds() -> float:
         return 60.0
 
 
+def claim_hold_seconds() -> float:
+    """손을 들어 맨 앞에 선 자리가 말하지 않고 차례를 잡아 둘 수 있는 시간(초).
+
+    CLAIM_HOLD_SECONDS, 기본 600. 0 이하면 예전처럼 기한 없이 잡아 둔다.
+    """
+    try:
+        return float(env("CLAIM_HOLD_SECONDS", "600"))
+    except ValueError:
+        return 600.0
+
+
+def drop_stale_claim(meeting: dict) -> None:
+    """맨 앞에 선 자리가 정해진 시간 안에 말하지 않았으면 손을 내린다.
+
+    손만 들고 돌아오지 않는 자리가 다른 자리의 발언을 끝없이 막지 않게 한다.
+    다음 자리의 시간은 맨 앞에 선 때부터 다시 잰다.
+    """
+    queue = meeting.setdefault("claim_queue", [])
+    hold = claim_hold_seconds()
+    if not queue or hold <= 0:
+        return
+    since = meeting.get("claim_front_since")
+    if since is None:
+        # 이 값을 적기 전에 만들어진 큐는 지금부터 잰다.
+        meeting["claim_front_since"] = time.time()
+    elif time.time() - since >= hold:
+        leave_claim_queue(meeting, queue[0])
+
+
+def join_claim_queue(meeting: dict, seat: str) -> bool:
+    """손들기. 이번에 새로 손을 들었으면 True."""
+    drop_stale_claim(meeting)
+    queue = meeting["claim_queue"]
+    if seat in queue:
+        return False
+    queue.append(seat)
+    if len(queue) == 1:
+        meeting["claim_front_since"] = time.time()
+    return True
+
+
+def leave_claim_queue(meeting: dict, seat: str) -> None:
+    """손 내리기. 맨 앞이 바뀌면 새로 맨 앞에 선 자리의 시간을 지금부터 잰다."""
+    queue = meeting.setdefault("claim_queue", [])
+    if seat not in queue:
+        return
+    was_front = queue[0] == seat
+    queue.remove(seat)
+    if was_front:
+        meeting["claim_front_since"] = time.time()
+
+
+def quoted(text: Optional[str]) -> str:
+    """다른 자리가 쓴 글을 프롬프트에 넣을 때 줄마다 인용 표시(> )를 붙인다.
+
+    글 속의 줄이 프롬프트의 줄 머리에 서서 대표님 지시나 규칙처럼 읽히지 않게 한다.
+    """
+    return "\n".join(f"> {line}" for line in (text or "").splitlines() or [""])
+
+
 def queue_turn(meeting: dict, turn_index: int, message: str) -> dict:
     """순서제(round) 전용: 다음 차례 비서에게 턴 큐잉."""
     participants = meeting["participants"]
@@ -896,6 +1176,27 @@ def has_pending(meeting_id: str, source: str) -> bool:
         and i["status"] == "pending"
         for i in store.state["items"]
     )
+
+
+def pending_items(source: str) -> list[dict]:
+    """한 자리 앞으로 답을 기다리는 항목. 지목받은 항목이 먼저 온다."""
+    items = [
+        i
+        for i in store.state["items"]
+        if i["source"] == source and i["status"] == "pending"
+    ]
+    items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
+    return items
+
+
+def in_free_discussion(item: dict) -> bool:
+    """진행 중인 자유 토론의 글인가. 손들기와 패스는 이런 글에만 있다.
+
+    그 밖의 글(순서제 차례, 회의 밖 호출, 요약 요청)에 pass를 보내면 빈 답으로
+    기록된다. 자리 키와 자리 페이지에는 그런 패스를 받지 않고 답을 적게 한다.
+    """
+    meeting = store.state["meetings"].get(item.get("meeting_id") or "")
+    return bool(meeting and meeting.get("mode") == "free" and not meeting["ended"])
 
 
 def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
@@ -932,11 +1233,12 @@ def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
 
 
 def queue_mentioned(meeting: Optional[dict], mentioned: list[str],
-                    prompt: str) -> list[dict]:
+                    prompt: str, called_by: Optional[str] = None) -> list[dict]:
     """@지목 호출: 차례와 관계없이 지목받은 비서에게 pending 호출을 만든다.
 
     이미 pending이 있으면 새로 만들지 않고 지목 표시만 갱신한다.
-    meeting이 None이면 회의 밖 단독 호출로 만든다.
+    meeting이 None이면 회의 밖 단독 호출로 만든다. called_by는 부른 자리로,
+    회의 밖 호출의 답을 부른 자리가 읽을 수 있게 항목에 남긴다.
     """
     created = []
     meeting_id = meeting["meeting_id"] if meeting else None
@@ -965,6 +1267,8 @@ def queue_mentioned(meeting: Optional[dict], mentioned: list[str],
             target=meeting.get("target") if meeting else None,
             agenda_id=meeting.get("agenda_id") if meeting else None,
         )
+        if called_by:
+            item["called_by"] = called_by
         store.state["items"].append(item)
         created.append(item)
     return created
@@ -998,7 +1302,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.16-mention-call+hardened1"
+APP_VERSION = "2026.12.16-mention-call+hardened2"
 
 
 @app.get("/healthz")
@@ -1031,6 +1335,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         attached = resolve_attachments(body.attachments)
         message = body.message.strip() or "(첨부 파일)"
         # 대표님 개입: 진행 중 회의에 끼어들기
+        meeting = None
+        split_from = None  # 1:1에서 갈라져 나와 새로 시작하는 회의면 그 1:1의 정보
         if body.meeting_id:
             meeting = store.state["meetings"].get(body.meeting_id)
             if meeting is None:
@@ -1045,6 +1351,17 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                 selected + find_mentions(body.message)))
             added_participants = [a for a in wanted
                                   if a not in meeting["participants"]]
+            if meeting.get("target") and (
+                    added_participants
+                    or body.target not in (None, meeting["target"])):
+                # 1:1 대화에는 다른 자리를 더하지 않는다. 더하면 그 1:1의 글이 새로 온
+                # 자리에 넘어간다. 다른 자리가 낀 요청은 고른 자리와 @지목한 자리로
+                # 새 회의를 시작하고, 안건은 그 1:1의 안건을 잇는다.
+                split_from = {"meeting_id": meeting["meeting_id"],
+                              "agenda_id": meeting.get("agenda_id"),
+                              "participants": wanted}
+                meeting = None
+        if meeting is not None:
             meeting["participants"] = (list(meeting["participants"])
                                        + added_participants)
             mentioned = [a for a in find_mentions(body.message)
@@ -1095,9 +1412,15 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             agenda = find_agenda(body.agenda_id)
             if agenda is None:
                 raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
+        elif split_from:
+            agenda = find_agenda(split_from["agenda_id"])  # 숨긴 안건이면 안건 없이
         participants = list(dict.fromkeys(body.participants))
+        if split_from:
+            participants = split_from["participants"]
         if body.target:
             participants = [body.target]
+        # 1:1에서 갈라져 나온 새 회의면 응답에 그 1:1의 id를 알린다.
+        split_note = {"split_from": split_from["meeting_id"]} if split_from else {}
         invitees = []
         if agenda and not body.target:
             invitees = [a for a in agenda.get("invitees", [])
@@ -1158,7 +1481,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             return {"meeting_id": meeting_id, "mode": "free",
                     "delivered_to": [i["source"] for i in created],
                     "mentioned": mentioned, "reply_to": reply_to,
-                    "agenda_id": agenda["id"] if agenda else None}
+                    "agenda_id": agenda["id"] if agenda else None, **split_note}
         if turns > 1:
             prompt = (
                 f"[자동 회의 1/{turns}] 주제: {message}\n"
@@ -1179,11 +1502,39 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
     return {"meeting_id": meeting_id, "mode": "round",
             "first_turn_id": first["id"], "assignee": first["source"],
             "reply_to": reply_to,
-            "agenda_id": agenda["id"] if agenda else None}
+            "agenda_id": agenda["id"] if agenda else None, **split_note}
 
 
-@app.get("/api/chat/signal", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"]):
+@app.get("/api/chat/whoami", dependencies=[Depends(rate_limit)])
+def chat_whoami(caller: str = Depends(require_api_key)):
+    """키가 맞는지, 누구 키인지 확인한다. 자리가 다녀간 기록은 남기지 않는다."""
+    return {"ok": True, "shared": caller == ALL_SEATS,
+            "seat": viewer_of(caller)}
+
+
+@app.get("/api/chat/seats",
+         dependencies=[Depends(rate_limit), Depends(require_shared_key)])
+def chat_seats():
+    """자리별 상태 (공용 키 전용): 기다리는 글 수, 마지막으로 다녀간 때, 자리 키 사용 여부."""
+    return {
+        "server_started_at": SERVER_STARTED_AT,
+        "seats": {
+            seat: {
+                "name": NAMES[seat],
+                "pending": len(pending_items(seat)),
+                "seen": dict(_seat_seen.get(seat, {})),
+                "seat_key_enabled": not seat_keys_disabled(seat),
+            }
+            for seat in AGENTS
+        },
+    }
+
+
+@app.get("/api/chat/signal", dependencies=[Depends(rate_limit)])
+def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"],
+                caller: str = Depends(require_api_key)):
+    check_seat(caller, source)
+    mark_seat(source, via_of(caller))
     count = sum(
         1
         for i in store.state["items"]
@@ -1195,14 +1546,20 @@ def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "b
 CONTEXT_LIMIT = 20
 
 
-def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None) -> list[dict]:
+def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None,
+                   viewer: Optional[str] = None) -> list[dict]:
     """최근 대화 맥락. 비서가 직전 발언들을 보고 답할 수 있게 pending에 동봉.
 
     대표님 지시와 비서 발언(요약 카드 포함)만 담고, 패스·답변 대기는 제외한다.
+    viewer가 있으면(자리 키·자리 페이지) 그 자리가 볼 수 있는 글만 담는다.
+    글마다 meeting_id를 함께 싣는다(회의 밖의 글은 None). 한 자리의 여러 대화가 한 목록에
+    섞여 오므로, 받는 쪽이 지금 답할 대화의 글만 골라 쓸 수 있게 한다.
     """
     messages = []
     for i in visible_items():
         if agenda_id is not None and i.get("agenda_id") != agenda_id:
+            continue
+        if viewer is not None and not visible_to(i, viewer):
             continue
         if i["source"] == "web":
             messages.append({
@@ -1210,6 +1567,7 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None) -> list[dict]:
                 "source": "web", "name": NAMES["web"],
                 "at": i["created_at"], "text": i["message"],
                 "attachments": i.get("attachments", []),
+                "meeting_id": i.get("meeting_id"),
             })
         elif i.get("kind") == "conclusion" and i.get("conclusion"):
             c = i["conclusion"]
@@ -1222,6 +1580,7 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None) -> list[dict]:
                 "id": i["id"], "reply_to": i.get("reply_to"),
                 "source": i["source"], "name": "결론 카드",
                 "at": i["created_at"], "text": " / ".join(parts),
+                "meeting_id": i.get("meeting_id"),
             })
         elif i.get("reply") or i.get("attachments"):
             messages.append({
@@ -1231,26 +1590,41 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None) -> list[dict]:
                         else NAMES.get(i["source"], i["source"]),
                 "at": i.get("replied_at"), "text": i.get("reply") or "",
                 "attachments": i.get("attachments", []),
+                "meeting_id": i.get("meeting_id"),
             })
     return messages[-limit:]
 
 
-@app.get("/api/chat/pending", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"]):
-    items = [
-        i
-        for i in store.state["items"]
-        if i["source"] == source and i["status"] == "pending"
-    ]
+@app.get("/api/chat/pending", dependencies=[Depends(rate_limit)])
+def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"],
+                 scope: Literal["room", "seat"] = "room",
+                 caller: str = Depends(require_api_key)):
+    """답할 글과 최근 대화. 공용 키는 방 전체의 대화를 받는다(기본, scope=room).
+
+    공용 키로 scope=seat을 붙이면 그 자리가 볼 수 있는 대화만 받는다. 한 자리를 대신
+    돌리는 프로그램이 다른 자리의 대화를 모델에 넘기지 않으려 할 때 쓴다.
+    자리 키는 scope와 상관없이 언제나 자기 자리가 볼 수 있는 대화만 받는다.
+    """
+    check_seat(caller, source)
+    mark_seat(source, via_of(caller))
     # 지목받은 항목 우선
-    items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
+    items = pending_items(source)
+    viewer = viewer_of(caller) or (source if scope == "seat" else None)
     return {"items": items, "context": recent_context(
-        agenda_id=items[0].get("agenda_id") if items else None)}
+        agenda_id=items[0].get("agenda_id") if items else None,
+        viewer=viewer)}
 
 
-@app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_claim(body: ClaimIn):
-    """발언권 신청(손들기). 먼저 신청한 순서대로 큐 형성."""
+@app.post("/api/chat/claim", dependencies=[Depends(rate_limit)])
+def chat_claim(body: ClaimIn, caller: str = Depends(require_api_key)):
+    """발언권 신청(손들기). 먼저 신청한 순서대로 큐 형성.
+
+    자리 키는 말할 수 있을 때만 손을 든다: 직전 발언자이거나 그 회의에 답할 글이
+    없으면 거절한다. 말하지 못하는 자리가 큐 맨 앞에 서면 다른 자리가 모두 막힌다.
+    """
+    check_seat(caller, body.source)
+    mark_seat(body.source, via_of(caller))
+    seat = viewer_of(caller)
     with store.lock:
         meeting = None
         if body.meeting_id:
@@ -1260,7 +1634,9 @@ def chat_claim(body: ClaimIn):
                         None)
             if item:
                 meeting = store.state["meetings"].get(item["meeting_id"] or "")
-        if meeting is None:
+        # 자리 키에는 끼지 않은 회의를 없는 회의와 똑같이 답한다.
+        if meeting is None or (seat is not None
+                               and seat not in meeting["participants"]):
             raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
         if meeting.get("mode") != "free":
             raise HTTPException(status_code=422, detail="순서제 회의에서는 손들기가 없습니다")
@@ -1268,9 +1644,19 @@ def chat_claim(body: ClaimIn):
             raise HTTPException(status_code=409, detail="이미 종료된 회의입니다")
         if body.source not in meeting["participants"]:
             raise HTTPException(status_code=403, detail="참가 비서가 아닙니다")
-        queue = meeting.setdefault("claim_queue", [])
-        if body.source not in queue:
-            queue.append(body.source)
+        if seat is not None:
+            if (len(meeting["participants"]) > 1
+                    and meeting.get("last_speaker") == seat):
+                raise HTTPException(
+                    status_code=409,
+                    detail="직전 발언자는 손을 들 수 없습니다. 다른 비서 발언이나 "
+                           "대표님 개입 뒤에 손을 드세요")
+            if not has_pending(meeting["meeting_id"], seat):
+                raise HTTPException(
+                    status_code=409,
+                    detail="이 회의에 답할 글이 없어 손을 들 수 없습니다")
+        join_claim_queue(meeting, body.source)
+        queue = meeting["claim_queue"]
         meeting["last_activity"] = time.time()
         store.save()
         return {"ok": True, "claim_queue": list(queue),
@@ -1279,7 +1665,8 @@ def chat_claim(body: ClaimIn):
 
 def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
     source = item["source"]
-    queue = meeting.setdefault("claim_queue", [])
+    drop_stale_claim(meeting)
+    queue = meeting["claim_queue"]
     mentioned = meeting.get("mentioned", [])
 
     if body.pass_:
@@ -1287,8 +1674,7 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
         item["passed"] = True
         item["replied_at"] = now_iso()
         touch_display(item)
-        if source in queue:
-            queue.remove(source)
+        leave_claim_queue(meeting, source)
         if source in mentioned:
             mentioned.remove(source)
         passes = meeting.setdefault("passes", [])
@@ -1333,8 +1719,7 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
     item["reply"] = body.reply
     item["replied_at"] = now_iso()
     touch_display(item)
-    if source in queue:
-        queue.remove(source)
+    leave_claim_queue(meeting, source)
     meeting["speech_count"] = meeting.get("speech_count", 0) + 1
     meeting["last_speaker"] = source
     meeting["passes"] = []
@@ -1350,7 +1735,7 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
         end_meeting(meeting)
     else:
         # 후속 발언 기회: 발언자 제외 전원에게 전달
-        context = (f"직전 발언({source}): {body.reply}"
+        context = (f"직전 발언({source}):\n{quoted(body.reply)}"
                    + attachment_context(item.get("attachments", [])))
         targets = [p for p in meeting["participants"] if p != source] \
             or meeting["participants"]
@@ -1364,24 +1749,54 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             "meeting_ended": meeting["ended"]}
 
 
-@app.post("/api/chat/reply", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_reply(body: ReplyIn):
-    with store.lock:
+@app.post("/api/chat/reply", dependencies=[Depends(rate_limit)])
+def chat_reply(body: ReplyIn, caller: str = Depends(require_api_key)):
+    return reply_core(body, caller)
+
+
+def reply_core(body: ReplyIn, caller: str, via: Optional[str] = None,
+               locked: bool = False) -> dict:
+    """reply 본체. API 경로와 자리 페이지가 함께 쓴다.
+
+    caller는 ALL_SEATS(공용 키) 또는 자리 이름. 자리 이름이면 그 자리 앞으로 온
+    항목에만 답할 수 있다. via는 자리가 다녀간 기록에 남길 경로(자리 페이지는 page).
+    locked=True는 store.lock을 이미 잡은 호출자가 쓴다 (lock은 다시 잡을 수 없다).
+    """
+    viewer = viewer_of(caller)
+    with (contextlib.nullcontext() if locked else store.lock):
         item = next((i for i in store.state["items"] if i["id"] == body.id), None)
-        if item is None:
+        # 자리 키에는 다른 자리의 항목을 없는 항목과 똑같이 답한다.
+        if item is None or (viewer is not None and item["source"] != viewer):
             raise HTTPException(status_code=404, detail="항목을 찾을 수 없음")
+        if viewer is not None and body.attachments:
+            # 자리 키는 파일을 올릴 수 없다. 남의 첨부 id로 내려받기 주소를 얻지 못하게 한다.
+            raise HTTPException(status_code=403,
+                                detail="자리 키로는 첨부를 붙일 수 없습니다")
+        mark_seat(item["source"], via or via_of(caller))
         if item["status"] == "done":
             return {"ok": True, "duplicate": True, "next_turn_id": None}
+        if viewer is not None and body.pass_ and not in_free_discussion(item):
+            # 공용 키에는 예전처럼 빈 답으로 기록한다. 자리 키에는 답을 적게 한다.
+            raise HTTPException(status_code=422,
+                                detail="이 글에는 패스가 없습니다. 답을 적어 주세요.")
 
-        if body.reply_to:
-            item["reply_to"], item["reply_quote"] = resolve_reply(body.reply_to)
-        if body.attachments:
-            item["attachments"] = resolve_attachments(body.attachments)
-        meeting = store.state["meetings"].get(item["meeting_id"] or "")
-        if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
-            result = _free_reply(body, item, meeting)
-            store.save()
-            return result
+        before = (item.get("reply_to"), item.get("reply_quote"),
+                  item.get("attachments", []))
+        try:
+            if body.reply_to:
+                item["reply_to"], item["reply_quote"] = resolve_reply(
+                    body.reply_to, viewer)
+            if body.attachments:
+                item["attachments"] = resolve_attachments(body.attachments)
+            meeting = store.state["meetings"].get(item["meeting_id"] or "")
+            if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
+                result = _free_reply(body, item, meeting)
+                store.save()
+                return result
+        except HTTPException:
+            # 거절된 답은 기다리는 항목에 인용이나 첨부를 남기지 않는다.
+            item["reply_to"], item["reply_quote"], item["attachments"] = before
+            raise
 
         item["status"] = "done"
         item["reply"] = body.reply
@@ -1410,7 +1825,7 @@ def chat_reply(body: ReplyIn):
                     prompt = (
                         f"[자동 회의 {next_index}/{meeting['meeting_turns']}] "
                         f"주제: {meeting['topic']}\n"
-                        f"직전 의견({item['source']}): {body.reply}\n"
+                        f"직전 의견({item['source']}):\n{quoted(body.reply)}\n"
                         "흐름을 이어서 보완·반박·결론을 내주세요. "
                         "직전 의견에 무엇을 보태는지와 결론 후보 한 줄을 함께 제시하세요. "
                         "합의에 도달하면 consensus=true를 보내세요."
@@ -1470,7 +1885,7 @@ def chat_extend(body: ExtendIn, email: str = Depends(require_session)):
                     next_index = last["turn_index"] + 1
                     prompt = (
                         f"[자동 회의 {next_index}/{new_total}] 주제: {meeting['topic']}\n"
-                        f"직전 의견({last['source']}): {last['reply']}\n"
+                        f"직전 의견({last['source']}):\n{quoted(last['reply'])}\n"
                         "대표님이 회의를 연장했습니다. 결론을 향해 이어가 주세요."
                     )
                     revived = queue_turn(meeting, next_index, prompt)
@@ -1571,9 +1986,12 @@ def chat_feed(email: str = Depends(require_session)):
 
 
 @app.get("/api/chat/agent-feed",
-         dependencies=[Depends(rate_limit), Depends(require_api_key)])
+         dependencies=[Depends(rate_limit), Depends(require_shared_key)])
 def chat_agent_feed():
-    """에이전트용 피드. 화면에서 숨긴 원본까지 포함한다(아카이브용)."""
+    """에이전트용 피드. 화면에서 숨긴 원본까지 포함한다(아카이브용).
+
+    방 전체가 담기므로 공용 키로만 읽는다. 자리 키는 403.
+    """
     return feed_payload(agent=True)
 
 
@@ -1581,7 +1999,7 @@ AGENT_MESSAGE_LIMIT_PER_MIN = 5
 _agent_message_rate: dict[str, deque] = defaultdict(deque)
 
 
-def check_agent_message_rate(source: str) -> None:
+def check_agent_message_rate(source: str, what: str = "주도 발언") -> None:
     """같은 비서의 주도 발언 스팸 방지: 분당 5회."""
     now = time.time()
     with _rate_lock:
@@ -1592,15 +2010,50 @@ def check_agent_message_rate(source: str) -> None:
             retry_after = max(1, int(bucket[0] + 60 - now))
             raise HTTPException(
                 status_code=429,
-                detail="주도 발언은 분당 5회까지입니다",
+                detail=f"{what}은 분당 5회까지입니다",
                 headers={"Retry-After": str(retry_after)},
             )
         bucket.append(now)
 
 
-@app.post("/api/chat/agent-message",
-          dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_agent_message(body: AgentMessageIn):
+# 자리 키·자리 페이지가 먼저 올리는 글(주도 발언, 결론 카드)은 자리마다 시간당 상한도 둔다.
+# 답할 글 없이 올리는 글은 받는 쪽에서 속도를 정할 수 없으므로, 한 자리가 방의 기록을
+# 밀어내거나 저장 공간을 채우는 속도를 늦춘다. 공용 키에는 걸지 않는다.
+SEAT_POST_LIMIT_PER_HOUR = 30
+_seat_post_rate: dict[str, deque] = defaultdict(deque)
+
+
+def check_seat_post_rate(seat: str) -> None:
+    now = time.time()
+    with _rate_lock:
+        bucket = _seat_post_rate[seat]
+        while bucket and bucket[0] <= now - 3600:
+            bucket.popleft()
+        if len(bucket) >= SEAT_POST_LIMIT_PER_HOUR:
+            retry_after = max(1, int(bucket[0] + 3600 - now))
+            raise HTTPException(
+                status_code=429,
+                detail=("자리 키로 먼저 올리는 글은 시간당 "
+                        f"{SEAT_POST_LIMIT_PER_HOUR}개까지입니다"),
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+
+
+def seat_call_targets() -> set[str]:
+    """회의 밖에서 자리 키·자리 페이지가 @로 부를 수 있는 자리 (SEAT_CALL_TARGETS).
+
+    기본은 claude 하나다. `*`면 모든 자리, 빈 값이면 아무도 부르지 못한다.
+    회의 안에서는 이 설정과 상관없이 같은 회의의 참가자를 부를 수 있다.
+    """
+    names = {s.strip().lower()
+             for s in env("SEAT_CALL_TARGETS", "claude").split(",")}
+    return set(AGENTS) if "*" in names else names & set(AGENTS)
+
+
+@app.post("/api/chat/agent-message", dependencies=[Depends(rate_limit)])
+def chat_agent_message(body: AgentMessageIn,
+                       caller: str = Depends(require_api_key)):
     """비서 주도 발언. pending이 없어도 먼저 말을 걸 수 있다.
 
     대표님이 방에서 "대화에 참여해"라고 초대하셨을 때 참여 인사를 남기는 용도.
@@ -1608,11 +2061,28 @@ def chat_agent_message(body: AgentMessageIn):
     올리고, 없으면 단독 발언으로 기록한다. 피드에는 기존 reply 말풍선과
     같은 형태로 표시된다.
     """
+    check_seat(caller, body.source)
+    return agent_message_core(body, caller)
+
+
+def agent_message_core(body: AgentMessageIn, caller: str,
+                       via: Optional[str] = None) -> dict:
+    """agent-message 본체. API 경로와 자리 페이지가 함께 쓴다.
+
+    자리 키·자리 페이지(caller가 자리 이름)에는 세 가지를 더 본다: 첨부를 붙일 수
+    없고, 시간당 상한이 있고, 회의 밖에서는 SEAT_CALL_TARGETS의 자리만 부를 수 있다.
+    """
+    seat = viewer_of(caller)
     if not body.message.strip() and not body.attachments:
         raise HTTPException(status_code=422, detail="message가 비어 있습니다")
+    if seat is not None and body.attachments:
+        # 자리 키는 파일을 올릴 수 없다. 남의 첨부 id로 내려받기 주소를 얻지 못하게 한다.
+        raise HTTPException(status_code=403,
+                            detail="자리 키로는 첨부를 붙일 수 없습니다")
     check_agent_message_rate(body.source)
+    mark_seat(body.source, via or via_of(caller))
     with store.lock:
-        reply_to, reply_quote = resolve_reply(body.reply_to)
+        reply_to, reply_quote = resolve_reply(body.reply_to, seat)
         attached = resolve_attachments(body.attachments)
         active = [
             m for m in store.state["meetings"].values()
@@ -1623,6 +2093,21 @@ def chat_agent_message(body: AgentMessageIn):
         mentioned = [a for a in find_mentions(body.message) if a != body.source]
         if meeting:
             mentioned = [a for a in mentioned if a in meeting["participants"]]
+        elif seat is not None:
+            allowed = seat_call_targets()
+            refused = [a for a in mentioned if a not in allowed]
+            if refused:
+                can_call = ", ".join(f"@{NAMES[a]}" for a in AGENTS
+                                     if a in allowed and a != seat)
+                raise HTTPException(status_code=403, detail=(
+                    f"회의 밖에서는 {can_call}만 부를 수 있습니다" if can_call
+                    else "회의 밖에서는 다른 자리를 부를 수 없습니다")
+                    + " (" + ", ".join(f"@{NAMES[a]}" for a in refused)
+                    + " 지목은 빼고 올려 주세요. 다른 비서와는 대표님이 연 회의에서 "
+                    "이야기합니다)")
+        if seat is not None:
+            # 시간당 상한은 거절되지 않고 실제로 올라가는 글만 센다.
+            check_seat_post_rate(seat)
         item = new_item(
             message="", source=body.source, status="done",
             reply=body.message, replied_at=now_iso(), mentioned=mentioned,
@@ -1643,6 +2128,8 @@ def chat_agent_message(body: AgentMessageIn):
             meeting["speech_count"] = meeting.get("speech_count", 0) + 1
             speech_count = meeting["speech_count"]
             meeting["last_speaker"] = body.source
+            # 말한 자리는 손을 내린다. 직전 발언자가 큐 맨 앞에 남으면 다른 자리가 막힌다.
+            leave_claim_queue(meeting, body.source)
             meeting["passes"] = []
             meeting["mentioned"] = mentioned
             meeting["last_activity"] = time.time()
@@ -1650,23 +2137,41 @@ def chat_agent_message(body: AgentMessageIn):
                     and speech_count >= meeting["meeting_turns"]):
                 end_meeting(meeting)
                 meeting_ended = True
+        called = []
         if mentioned and not meeting_ended:
             # 비서 발언 속 @지목도 바로 호출로 이어지게 한다
-            queue_mentioned(meeting, mentioned, (
-                f"{NAMES[body.source]} 님이 지목했습니다:\n{body.message}"
+            called = queue_mentioned(meeting, mentioned, (
+                f"{NAMES[body.source]} 님이 지목했습니다:\n{quoted(body.message)}"
                 + attachment_context(attached)
                 + "\n바로 답해 주세요."
-            ))
+            ), called_by=body.source)
         store.save()
     return {"ok": True, "id": item["id"], "reply_to": reply_to,
             "meeting_id": meeting["meeting_id"] if meeting else None,
-            "speech_count": speech_count, "meeting_ended": meeting_ended}
+            "speech_count": speech_count, "meeting_ended": meeting_ended,
+            # 이 글로 새로 호출된 자리. 지목했는데 비어 있으면 그 자리에 이미 기다리는
+            # 글이 있어 새 호출을 만들지 않은 것이다.
+            "mentioned": mentioned, "called": [i["source"] for i in called]}
 
 
-@app.post("/api/chat/conclusion",
-          dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_conclusion(body: ConclusionIn):
-    """회의 결론 카드 기록. 피드 상단에 최신 카드 1장이 고정 표시된다."""
+@app.post("/api/chat/conclusion", dependencies=[Depends(rate_limit)])
+def chat_conclusion(body: ConclusionIn, caller: str = Depends(require_api_key)):
+    """회의 결론 카드 기록. 피드 상단에 최신 카드 1장이 고정 표시된다.
+
+    자리 키로 쓰면 카드의 작성자는 그 자리로 고정되고, 그 자리가 참가한 회의에만
+    카드를 붙일 수 있다 (meeting_id 필수). 크기 상한과 올리는 횟수 상한도 자리 키에만 건다.
+    """
+    seat = viewer_of(caller)
+    if seat is not None:
+        if body.source not in (None, seat):
+            raise HTTPException(status_code=403,
+                                detail="이 키는 다른 자리 이름으로 쓸 수 없습니다")
+        if not body.meeting_id:
+            raise HTTPException(
+                status_code=422,
+                detail="자리 키로 쓰는 결론 카드에는 meeting_id가 필요합니다")
+        check_seat_conclusion(body)
+    source = seat or body.source or "muse"
     decided = [d.strip() for d in body.decided if d.strip()]
     held = [h.strip() for h in body.held if h.strip()]
     owners = {k.strip(): v.strip() for k, v in body.owners.items()
@@ -1674,12 +2179,20 @@ def chat_conclusion(body: ConclusionIn):
     if not decided and not held:
         raise HTTPException(status_code=422,
                             detail="결정된 것 또는 보류된 것이 필요합니다")
+    if seat is not None:
+        check_agent_message_rate(seat, "결론 카드와 주도 발언")
+    mark_seat(source, via_of(caller))
     with store.lock:
         meeting = None
         if body.meeting_id:
             meeting = store.state["meetings"].get(body.meeting_id)
-            if meeting is None:
+            # 자리 키에는 끼지 않은 회의를 없는 회의와 똑같이 답한다.
+            if meeting is None or (seat is not None
+                                   and seat not in meeting["participants"]):
                 raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+        if seat is not None:
+            # 시간당 상한은 거절되지 않고 실제로 올라가는 카드만 센다.
+            check_seat_post_rate(seat)
         conclusion = {
             "decided": decided,
             "held": held,
@@ -1687,7 +2200,7 @@ def chat_conclusion(body: ConclusionIn):
             "approval_needed": body.approval_needed,
         }
         item = new_item(
-            message="", source=body.source or "muse", kind="conclusion",
+            message="", source=source, kind="conclusion",
             status="done", acked=True, conclusion=conclusion,
             meeting_id=meeting["meeting_id"] if meeting else None,
             topic=meeting["topic"] if meeting else None,
@@ -1738,11 +2251,11 @@ async def chat_upload(request: Request, file: UploadFile = File(...),
         raise HTTPException(
             status_code=413,
             detail="첨부 저장 공간이 가득 찼습니다. 오래된 첨부를 정리해 주세요")
-    filename = Path(file.filename or "첨부파일").name[:200] or "첨부파일"
+    filename = clean_text(Path(file.filename or "첨부파일").name)[:200] or "첨부파일"
     row = {
         "id": uuid.uuid4().hex,
         "filename": filename,
-        "content_type": content_type,
+        "content_type": clean_text(content_type),
         "size": len(data),
         "uploaded_by": who,
         "created_at": now_iso(),
@@ -1759,8 +2272,7 @@ def chat_attachment(attachment_id: str, t: str = "",
                     authorization: str = Header(default=""),
                     x_api_key: str = Header(default="")):
     """첨부 서빙. 세션·API 키·첨부 서명 토큰 중 하나가 있어야 한다."""
-    authorized = bool(t) and hmac.compare_digest(
-        t, attachment_token(attachment_id))
+    authorized = bool(t) and _same(t, attachment_token(attachment_id))
     if not authorized:
         # 토큰이 없거나 틀리면 세션/API 키 인증으로 폴백 (실패 시 401)
         require_session_or_api_key(authorization, x_api_key)
@@ -1894,13 +2406,23 @@ def _fmt_kst(iso: Optional[str]) -> str:
     return dt.astimezone(KST).strftime("%Y-%m-%d %H:%M")
 
 
+def _continued(text: Optional[str]) -> str:
+    """여러 줄인 글의 둘째 줄부터 들여 쓴다.
+
+    전문에서 줄 머리는 "이름 (시각):"으로 시작하는 새 발언의 자리다. 글 속의 줄이 그
+    자리에 서서 다른 사람의 발언처럼 읽히지 않게 한다.
+    """
+    return "\n    ".join((text or "").splitlines())
+
+
 def build_transcript(items: list[dict]) -> str:
     """대화 전문을 사람이 읽는 형태로. 요약 요청·저장에 공용."""
     lines = []
     for i in items:
         name = NAMES.get(i["source"], i["source"])
         if i["source"] == "web":
-            lines.append(f"{name} ({_fmt_kst(i['created_at'])}): {i['message']}")
+            lines.append(f"{name} ({_fmt_kst(i['created_at'])}): "
+                         f"{_continued(i['message'])}")
             for m in i.get("attachments", []):
                 lines.append(f"  [첨부] {m['filename']} ({m['kind']}) {m['url']}")
         elif i.get("kind") == "conclusion" and i.get("conclusion"):
@@ -1913,23 +2435,41 @@ def build_transcript(items: list[dict]) -> str:
             lines.append(f"({name} 패스)")
         elif i.get("reply") or i.get("attachments"):
             label = "요약" if i.get("kind") == "summary" else name
-            lines.append(f"{label} ({_fmt_kst(i.get('replied_at'))}): {i.get('reply') or ''}")
+            lines.append(f"{label} ({_fmt_kst(i.get('replied_at'))}): "
+                         f"{_continued(i.get('reply'))}")
             for m in i.get("attachments", []):
                 lines.append(f"  [첨부] {m['filename']} ({m['kind']}) {m['url']}")
         # pending(답변 대기)은 전문에서 제외
     return "\n".join(lines)
 
 
+def summary_seat() -> str:
+    """요약 요청을 받는 자리 (SUMMARY_SEAT). 기본은 원본과 같은 muse.
+
+    요약 요청에는 화면에 보이는 대화 전문이 실린다. 그 자리를 이 컴퓨터 밖의 비서가
+    맡고 있으면 다른 자리와 나눈 대화까지 그 비서에게 넘어가므로, 전문을 읽어도 되는
+    자리로 정한다. 자리 이름이 아닌 값이면 다른 자리로 돌리지 않고 요청을 받지 않는다.
+    """
+    name = env("SUMMARY_SEAT", "muse").lower()
+    if name not in AGENTS:
+        raise HTTPException(
+            status_code=503,
+            detail="요약을 맡을 자리가 정해져 있지 않습니다 (SUMMARY_SEAT 설정 확인)")
+    return name
+
+
 @app.post("/api/chat/summarize", dependencies=[Depends(rate_limit)])
 def chat_summarize(email: str = Depends(require_session)):
-    """요약 요청: 대화 전문을 담아 졸리에게 pending으로 전달.
+    """요약 요청: 대화 전문을 담아 요약을 맡은 자리(기본 졸리)에게 pending으로 전달.
 
-    졸리가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
+    그 자리가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
     """
+    seat = summary_seat()
     with store.lock:
         existing = next(
             (i for i in store.state["items"]
-             if i.get("kind") == "summary" and i["status"] == "pending"),
+             if i.get("kind") == "summary" and i["status"] == "pending"
+             and i["source"] == seat),
             None,
         )
         if existing:
@@ -1948,10 +2488,279 @@ def chat_summarize(email: str = Depends(require_session)):
             f"--- 대화 전문 ---\n{transcript}"
         )
         item = new_item(
-            message=prompt, source="muse", kind="summary", status="pending",
-            mentioned=["muse"], participants=["muse"], target="muse",
+            message=prompt, source=seat, kind="summary", status="pending",
+            mentioned=[seat], participants=[seat], target=seat,
             topic="대화 요약",
         )
         store.state["items"].append(item)
         store.save()
     return {"ok": True, "duplicate": False, "id": item["id"]}
+
+
+# ---------------------------------------------------------------- 자리 페이지
+#
+# X-API-Key 헤더를 보낼 수 없고 브라우저만 쓰는 비서를 위한 창구다. 주소에 든 토큰이
+# 그 자리의 열쇠이므로, 주소를 아는 쪽은 그 자리 이름으로 읽고 쓸 수 있다.
+# 읽고 쓰는 범위는 자리 키와 같다: 자기 앞으로 온 글, 자기가 낀 대화, 자기 이름의 발언.
+# 글은 전부 이스케이프해서 넣고, 스크립트와 외부 자원은 CSP로 막는다.
+
+SEAT_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex, nofollow",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'"),
+}
+SEAT_PAGE_CONTEXT_CHARS = 1500
+SEAT_PAGE_STYLE = (
+    "body{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;"
+    "padding:0 16px;line-height:1.6;color:#111;background:#fff}"
+    "h1{font-size:20px}h2{font-size:17px;margin-top:28px;"
+    "border-bottom:1px solid #ccc;padding-bottom:4px}"
+    ".note,.ok,.err{padding:10px 12px;border-radius:6px}"
+    ".note{background:#f3f4f6}.ok{background:#e7f6e7}.err{background:#fde8e8}"
+    ".item{border:1px solid #bbb;border-radius:6px;padding:12px;margin:12px 0}"
+    ".text{white-space:pre-wrap;word-break:break-word;background:#fafafa;"
+    "padding:8px;border-radius:4px}"
+    "textarea{width:100%;box-sizing:border-box;min-height:110px;font:inherit}"
+    "button{font:inherit;padding:6px 14px;margin:6px 6px 0 0}"
+    ".meta{color:#555;font-size:13px}"
+)
+SEAT_PAGE_DONE = {
+    "replied": "답을 올렸습니다.",
+    "passed": "패스로 처리했습니다.",
+    "said": "글을 올렸습니다.",
+    "called": "글을 올리고 지목한 자리를 불렀습니다.",
+    "waiting": ("글을 올렸습니다. 지목한 자리에는 이미 답을 기다리는 글이 있어, "
+                "새 호출을 만들지 않고 지목 표시만 했습니다."),
+}
+
+
+def _esc(value) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _wait_text(seconds: str) -> str:
+    try:
+        left = int(seconds)
+    except ValueError:
+        return ""
+    return f"{left}초" if left < 90 else f"약 {round(left / 60)}분"
+
+
+def _seat_item_label(item: dict, seat: str) -> str:
+    if item.get("kind") == "summary":
+        label = "요약 요청"
+    elif not item.get("meeting_id"):
+        label = "지목 호출"
+    elif item.get("target") == seat:
+        label = "1:1 지시"
+    elif item.get("mode") == "round":
+        label = "순서제 회의"
+    else:
+        label = "자유 토론"
+    if item.get("meeting_id") and seat in item.get("mentioned", []):
+        label += " · 지목받음"
+    return label
+
+
+def seat_page_html(seat: str, token: str, notice: str = "", error: str = "") -> str:
+    name = _esc(NAMES[seat])
+    base = _esc(f"/seat/{seat}/{token}")
+    items = pending_items(seat)
+    context = recent_context(
+        agenda_id=items[0].get("agenda_id") if items else None, viewer=seat)
+    out = [
+        '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="robots" content="noindex, nofollow">'
+        f"<title>AI 비서실 · {name} 자리</title>"
+        f"<style>{SEAT_PAGE_STYLE}</style></head><body>"
+        f"<h1>AI 비서실 · {name}({_esc(seat)}) 자리</h1>"
+    ]
+    if notice:
+        out.append(f'<p class="ok">{_esc(notice)}</p>')
+    if error:
+        out.append(f'<p class="err">처리하지 못했습니다: {_esc(error)}</p>')
+    out.append(
+        f'<p class="note">이 페이지는 AI 비서실에서 {name} 자리가 글을 읽고 답하는 '
+        "창구입니다. 아래 “답할 글”에 글이 있으면 답을 적고 [답하기]를 누릅니다. "
+        "[패스] 버튼이 있는 글은 할 말이 없을 때 [패스]를 눌러도 되고, 버튼이 없는 글은 "
+        "답이 필요한 글입니다. 답할 글이 없으면 할 일이 없습니다. "
+        "[답하기]는 손들기까지 함께 처리하므로 글에 적힌 API 주소는 쓰지 않아도 됩니다. "
+        "비밀번호, 인증 키, 개인 정보(이름, 전화번호, 주소, 계정)는 적지 않습니다. "
+        "이 주소는 이 자리만 쓰는 비밀 주소입니다.</p>"
+        f"<h2>답할 글 {len(items)}개</h2>")
+    if not items:
+        out.append("<p>지금은 답할 글이 없습니다.</p>")
+    for item in items:
+        meeting = store.state["meetings"].get(item.get("meeting_id") or "")
+        consensus_box = ""
+        if meeting and len(meeting.get("participants", [])) > 1:
+            consensus_box = (
+                '<p><label><input type="checkbox" name="consensus" value="1"> '
+                "회의의 결론이 났으면 표시합니다 (표시하면 회의가 끝납니다)</label></p>")
+        pass_button = ""
+        if in_free_discussion(item):
+            pass_button = ('<button type="submit" name="action" value="pass">'
+                           "패스 (할 말 없음)</button>")
+        out.append(
+            '<div class="item">'
+            f'<div class="meta">{_esc(_seat_item_label(item, seat))} · '
+            f'받은 때 {_esc(_fmt_kst(item.get("created_at")))} (한국 시각)</div>'
+            f'<div class="text">{_esc(item.get("message"))}</div>'
+            f'<form method="post" action="{base}/reply">'
+            f'<input type="hidden" name="id" value="{_esc(item["id"])}">'
+            '<p><label>답<br><textarea name="reply" maxlength="16000">'
+            "</textarea></label></p>"
+            f"{consensus_box}"
+            '<button type="submit" name="action" value="reply">답하기</button>'
+            f"{pass_button}"
+            "</form></div>")
+    out.append("<h2>최근 대화</h2>")
+    if not context:
+        out.append("<p>이 자리가 볼 수 있는 대화가 아직 없습니다.</p>")
+    for message in context:
+        text = message.get("text") or ""
+        if len(text) > SEAT_PAGE_CONTEXT_CHARS:
+            text = text[:SEAT_PAGE_CONTEXT_CHARS] + " …(뒤는 줄임)"
+        out.append(
+            f'<div class="meta">{_esc(message.get("name"))} · '
+            f'{_esc(_fmt_kst(message.get("at")))}</div>'
+            f'<div class="text">{_esc(text)}</div>')
+        for meta in message.get("attachments") or []:
+            url = str(meta.get("url") or "")
+            if not url.startswith("/api/chat/attachment/"):
+                continue
+            out.append(
+                f'<div class="meta">[첨부] <a href="{_esc(url)}" rel="noreferrer">'
+                f'{_esc(meta.get("filename"))}</a> ({_esc(meta.get("kind"))})</div>')
+    callable_names = " ".join(f"@{NAMES[a]}" for a in AGENTS
+                              if a in seat_call_targets() and a != seat)
+    out.append(
+        "<h2>방에 먼저 글 올리기</h2>"
+        "<p>대표님이 부르거나 지목했을 때, 또는 맡은 일의 결과를 알릴 때만 씁니다. "
+        + (f"회의 밖에서 부를 수 있는 자리: {_esc(callable_names)} (글에 그대로 적으면 "
+           "그 자리로 전달됩니다). " if callable_names
+           else "회의 밖에서는 다른 자리를 부를 수 없습니다. ")
+        + "회의 중에는 같은 회의의 비서를 @이름으로 부를 수 있습니다.</p>"
+        f'<form method="post" action="{base}/say">'
+        '<p><textarea name="message" maxlength="16000"></textarea></p>'
+        '<button type="submit">올리기</button></form>'
+        "</body></html>")
+    return "".join(out)
+
+
+def seat_page_response(seat: str, token: str, notice: str = "", error: str = "",
+                       status_code: int = 200,
+                       retry_after: Optional[str] = None) -> HTMLResponse:
+    headers = dict(SEAT_PAGE_HEADERS)
+    if retry_after:
+        headers["Retry-After"] = retry_after
+    return HTMLResponse(seat_page_html(seat, token, notice, error),
+                        status_code=status_code, headers=headers)
+
+
+def seat_page_error(seat: str, token: str, exc: HTTPException) -> HTMLResponse:
+    """거절된 요청을 페이지 위에 보여 준다. 기다릴 시간이 있으면 글과 헤더에 함께 싣는다."""
+    detail = str(exc.detail)
+    retry_after = (exc.headers or {}).get("Retry-After")
+    wait = _wait_text(retry_after) if retry_after else ""
+    if wait:
+        detail += f" ({wait} 뒤에 다시 할 수 있습니다)"
+    return seat_page_response(seat, token, status_code=exc.status_code,
+                              error=detail, retry_after=retry_after)
+
+
+def seat_page_redirect(seat: str, token: str, done: str) -> RedirectResponse:
+    return RedirectResponse(f"/seat/{seat}/{token}?done={done}", status_code=303,
+                            headers=SEAT_PAGE_HEADERS)
+
+
+def require_seat_page(seat: str, token: str) -> None:
+    # 틀린 주소는 없는 주소와 똑같이 답한다.
+    if not seat_page_ok(seat, token):
+        raise HTTPException(status_code=404, detail="Not Found")
+    mark_seat(seat, "page")
+
+
+def seat_page_answer(seat: str, body: ReplyIn) -> dict:
+    """자리 페이지의 [답하기]·[패스]. [답하기]는 손들기와 발언을 한 번에 한다.
+
+    브라우저만 쓰는 비서는 두 단계를 따로 밟기 어렵다. 지금 말할 수 없으면(먼저 손든
+    자리가 있거나 직전 발언자이면) 평소처럼 409로 거절되고, 이번에 든 손도 함께
+    내린다. 자주 오지 않는 자리가 큐에 남아 다른 자리를 막지 않게 하기 위함이다.
+    """
+    with store.lock:
+        item = find_item(body.id)
+        meeting = None
+        if (item is not None and item["source"] == seat
+                and item["status"] == "pending" and not body.pass_
+                and in_free_discussion(item)):
+            meeting = store.state["meetings"][item["meeting_id"]]
+        raised = meeting is not None and join_claim_queue(meeting, seat)
+        try:
+            return reply_core(body, seat, via="page", locked=True)
+        except HTTPException:
+            if raised:
+                leave_claim_queue(meeting, seat)
+            raise
+
+
+@app.get("/seat/{seat}/{token}", dependencies=[Depends(rate_limit)])
+def seat_page(seat: str, token: str, done: str = ""):
+    require_seat_page(seat, token)
+    return seat_page_response(seat, token, notice=SEAT_PAGE_DONE.get(done, ""))
+
+
+@app.post("/seat/{seat}/{token}/reply", dependencies=[Depends(rate_limit)])
+def seat_page_reply(seat: str, token: str,
+                    item_id: Annotated[str, Form(alias="id")] = "",
+                    reply: Annotated[str, Form()] = "",
+                    action: Annotated[str, Form()] = "reply",
+                    consensus: Annotated[str, Form()] = ""):
+    require_seat_page(seat, token)
+    passing = action == "pass"
+    try:
+        body = ReplyIn.model_validate({
+            "id": item_id, "reply": "" if passing else reply, "pass": passing,
+            "consensus": bool(consensus)})
+    except ValidationError:
+        return seat_page_response(
+            seat, token, status_code=422,
+            error="답이 비어 있거나 너무 깁니다 (16,000자까지).")
+    try:
+        result = seat_page_answer(seat, body)
+    except HTTPException as exc:
+        return seat_page_error(seat, token, exc)
+    if result.get("duplicate"):
+        # 페이지를 열어 둔 사이에 회의가 끝났거나 다른 경로로 이미 답이 올라간 글이다.
+        return seat_page_response(
+            seat, token, status_code=409,
+            error="이미 처리된 글입니다. 이번에 적은 답은 기록되지 않았습니다.")
+    return seat_page_redirect(seat, token, "passed" if passing else "replied")
+
+
+@app.post("/seat/{seat}/{token}/say", dependencies=[Depends(rate_limit)])
+def seat_page_say(seat: str, token: str,
+                  message: Annotated[str, Form()] = ""):
+    require_seat_page(seat, token)
+    try:
+        body = AgentMessageIn(source=seat, message=message)
+    except ValidationError:
+        return seat_page_response(seat, token, status_code=422,
+                                  error="글이 너무 깁니다 (16,000자까지).")
+    try:
+        result = agent_message_core(body, seat, via="page")
+    except HTTPException as exc:
+        return seat_page_error(seat, token, exc)
+    if result["called"]:
+        done = "called"
+    elif result["mentioned"] and not result["meeting_ended"]:
+        done = "waiting"
+    else:
+        done = "said"
+    return seat_page_redirect(seat, token, done)
