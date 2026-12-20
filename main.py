@@ -52,6 +52,9 @@ KST = timezone(timedelta(hours=9))
 MB = 1024 * 1024
 ATTACHMENT_LIMITS = {"image": 10 * MB, "video": 50 * MB, "file": 20 * MB}
 ATTACHMENT_TOTAL_LIMIT = 400 * MB  # 전체 첨부 합계 상한
+# 브라우저에서 바로 보여 줄 형식 (그 밖은 내려받기)
+INLINE_CONTENT_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp",
+                        "video/mp4", "video/webm"}
 MAX_ATTACHMENTS_PER_MESSAGE = 10
 
 MENTION_PATTERNS = {
@@ -81,8 +84,29 @@ def allowed_emails() -> set[str]:
 
 
 def session_secret() -> bytes:
-    secret = env("SESSION_SECRET") or env("RELAY_SHARED_KEY")
-    return secret.encode()
+    # 세션 서명 키는 에이전트 공용 키와 분리한다. 공용 키로 넘어가는 폴백은 두지 않는다.
+    return env("SESSION_SECRET").encode()
+
+
+def check_secrets() -> None:
+    """비밀값이 없거나 짧거나 서로 같으면 서버를 띄우지 않는다.
+
+    SESSION_SECRET이 비면 공용 키를 가진 비서가 주인 세션을 만들 수 있으므로
+    시작 단계에서 막는다.
+    """
+    key, session = env("RELAY_SHARED_KEY"), env("SESSION_SECRET")
+    problems = []
+    if len(key) < 32:
+        problems.append("RELAY_SHARED_KEY는 32자 이상이어야 합니다")
+    if len(session) < 32:
+        problems.append("SESSION_SECRET은 32자 이상이어야 합니다")
+    if key and key == session:
+        problems.append("SESSION_SECRET은 RELAY_SHARED_KEY와 달라야 합니다")
+    if problems:
+        raise RuntimeError("비밀값 설정 오류: " + "; ".join(problems))
+
+
+check_secrets()
 
 
 def now_iso() -> str:
@@ -218,10 +242,9 @@ class PostgresStore:
 def make_store():
     database_url = env("DATABASE_URL")
     if database_url:
-        try:
-            return PostgresStore(database_url)
-        except Exception as exc:  # 연결 실패 시 서비스 중단 대신 파일 폴백
-            print(f"[경고] Postgres 연결 실패, 파일 저장으로 폴백: {exc}")
+        # DATABASE_URL이 있으면 Postgres만 쓴다. 연결 실패 때 임시 파일로 넘어가면
+        # 그동안의 대화가 다음 재시작에 사라지므로, 오류를 그대로 올려 재시작되게 한다.
+        return PostgresStore(database_url)
     return FileStore(env("STATE_PATH", "/tmp/ai-office-state.json"))
 
 
@@ -388,10 +411,8 @@ class PostgresAttachments:
 
 def make_attachments():
     if isinstance(store, PostgresStore):
-        try:
-            return PostgresAttachments(store.url)
-        except Exception as exc:
-            print(f"[경고] 첨부 테이블 초기화 실패, 파일 저장으로 폴백: {exc}")
+        # 대화가 Postgres에 있는 동안에는 첨부도 Postgres에만 둔다 (임시 파일 폴백 없음).
+        return PostgresAttachments(store.url)
     state_path = Path(env("STATE_PATH", "/tmp/ai-office-state.json"))
     return FileAttachments(str(state_path.with_name("attachments.json")))
 
@@ -430,11 +451,41 @@ _rate: dict[str, deque] = defaultdict(deque)
 _rate_lock = threading.Lock()
 
 
+def _caller_identity(request: Request) -> str:
+    """요청 제한용 호출자 구분. 인증된 호출자는 익명 요청과 다른 칸을 쓴다.
+
+    익명 요청이 주인·비서와 같은 칸을 채워 잠그지 못하게 하기 위함이다.
+    """
+    expected = env("RELAY_SHARED_KEY")
+    key = request.headers.get("x-api-key", "")
+    if expected and key and hmac.compare_digest(key, expected):
+        return "agent"
+    authorization = request.headers.get("authorization", "")
+    if authorization.startswith("Bearer "):
+        try:
+            return "owner:" + require_session(authorization)
+        except HTTPException:
+            pass
+    return "anon:" + (request.client.host if request.client else "?")
+
+
+def _prune_rate(now: float) -> None:
+    """오래된 칸을 지워 칸 수가 끝없이 늘지 않게 한다."""
+    if len(_rate) < 2000:
+        return
+    for stale in [k for k, b in _rate.items() if not b or b[-1] <= now - 60]:
+        del _rate[stale]
+
+
 def rate_limit(request: Request) -> None:
     limit = int(env("RATE_LIMIT_PER_MIN", "120"))
-    key = f"{request.client.host if request.client else '?'}:{request.url.path}"
+    # 경로는 실제 주소가 아니라 라우트 틀로 묶는다 (임의 id마다 칸이 생기지 않게).
+    route = request.scope.get("route")
+    path = getattr(route, "path", None) or request.url.path
+    key = f"{_caller_identity(request)}:{path}"
     now = time.time()
     with _rate_lock:
+        _prune_rate(now)
         bucket = _rate[key]
         while bucket and bucket[0] <= now - 60:
             bucket.popleft()
@@ -611,7 +662,75 @@ class AgendaDeleteIn(BaseModel):
 
 # ---------------------------------------------------------------- 앱
 
-app = FastAPI(title="AI 비서실 릴레이")
+# 공개 API 문서(/docs, /redoc, /openapi.json)는 끈다.
+app = FastAPI(title="AI 비서실 릴레이", docs_url=None, redoc_url=None,
+              openapi_url=None)
+
+MAX_JSON_BODY = 256 * 1024
+MAX_UPLOAD_BODY = max(ATTACHMENT_LIMITS.values()) + MB  # multipart 여유 1MB
+UPLOAD_PATH = "/api/chat/upload"
+
+
+class BodyLimitMiddleware:
+    """본문을 읽기 전에 크기를, 업로드는 인증까지 먼저 확인한다.
+
+    FastAPI는 의존성(인증·요청 제한)보다 본문 파싱을 먼저 하므로, 여기서 막지
+    않으면 익명 요청의 큰 본문이 그대로 메모리나 임시 디스크에 올라간다.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+        is_upload = scope.get("path") == UPLOAD_PATH
+        cap = MAX_UPLOAD_BODY if is_upload else MAX_JSON_BODY
+
+        async def reject(status: int, detail: str) -> None:
+            await JSONResponse({"detail": detail}, status_code=status)(
+                scope, receive, send)
+
+        length = headers.get("content-length")
+        if length is not None:
+            try:
+                declared = int(length)
+            except ValueError:
+                await reject(400, "Content-Length 형식 오류")
+                return
+            if declared > cap:
+                await reject(413, "요청 본문이 너무 큽니다")
+                return
+        if is_upload:
+            try:
+                require_session_or_api_key(headers.get("authorization", ""),
+                                           headers.get("x-api-key", ""))
+            except HTTPException as exc:
+                await reject(exc.status_code, str(exc.detail))
+                return
+
+        received = 0
+
+        async def limited_receive():
+            # Content-Length 없이 조각으로 오는 본문도 상한을 넘으면 끊는다.
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > cap:
+                    raise HTTPException(status_code=413,
+                                        detail="요청 본문이 너무 큽니다")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+# 본문 상한을 먼저 넣고 CORS를 나중에 넣는다. 나중에 넣은 미들웨어가 바깥쪽이므로
+# 여기서 돌려보낸 오류 응답에도 CORS 헤더가 붙는다.
+app.add_middleware(BodyLimitMiddleware)
 
 _origins = [o.strip() for o in env("ALLOWED_ORIGINS").split(",") if o.strip()]
 app.add_middleware(
@@ -879,7 +998,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.16-mention-call"
+APP_VERSION = "2026.12.16-mention-call+hardened1"
 
 
 @app.get("/healthz")
@@ -887,45 +1006,8 @@ def healthz():
     return {"ok": True, "storage": store.backend, "version": APP_VERSION}
 
 
-# ---------------------------------------------------------------- 공개 카운터
-# 설치 가이드 PDF 다운로드 수. 로그인 없이 읽고 올릴 수 있는 공개 집계이며,
-# 대화 상태와 같은 저장소(Postgres JSONB 또는 파일 폴백)에 영구 보존된다.
-
-def kst_day() -> str:
-    return datetime.now(KST).strftime("%Y-%m-%d")
-
-
-def guide_download_stats() -> dict:
-    downloads = store.state["guide_downloads"]
-    days = downloads.get("days") or {}
-    day = kst_day()
-    return {"total": int(downloads.get("total") or 0),
-            "today": int(days.get(day) or 0), "day": day}
-
-
-@app.get("/api/public/guide-downloads")
-def guide_downloads_get():
-    """설치 가이드 다운로드 누적·오늘 수 (공개, 인증 없음)."""
-    with store.lock:
-        _ensure_state(store.state)
-        return {"ok": True, **guide_download_stats()}
-
-
-@app.post("/api/public/guide-downloads", dependencies=[Depends(rate_limit)])
-def guide_downloads_hit():
-    """다운로드 1회 집계. 누적과 KST 날짜별로 1씩 올린다."""
-    with store.lock:
-        _ensure_state(store.state)
-        downloads = store.state["guide_downloads"]
-        day = kst_day()
-        days = downloads.setdefault("days", {})
-        downloads["total"] = int(downloads.get("total") or 0) + 1
-        days[day] = int(days.get(day) or 0) + 1
-        if len(days) > 400:
-            for old in sorted(days)[:-400]:
-                days.pop(old, None)
-        store.save()
-        return {"ok": True, **guide_download_stats()}
+# 원본의 공개 카운터(/api/public/guide-downloads, 원 제작자의 설치 가이드 다운로드 수)는
+# 뺐다. 로그인 없이 호출할 때마다 전체 상태를 DB에 다시 쓰는 경로였다.
 
 
 @app.post("/api/auth/google", dependencies=[Depends(rate_limit)])
@@ -1686,8 +1768,10 @@ def chat_attachment(attachment_id: str, t: str = "",
     if found is None:
         raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
     meta, data = found
-    kind = attachment_kind(meta["content_type"])
-    disposition = "inline" if kind in ("image", "video") else "attachment"
+    # 브라우저에서 바로 열리는 형식은 스크립트를 담을 수 없는 것만 허용한다.
+    # SVG·HTML 등은 내려받기로만 준다 (릴레이 주소에서 스크립트가 돌지 않게).
+    disposition = ("inline" if meta["content_type"] in INLINE_CONTENT_TYPES
+                   else "attachment")
     # 한글 파일명은 RFC 5987 인코딩으로
     from urllib.parse import quote
     filename_q = quote(meta["filename"])
@@ -1699,6 +1783,8 @@ def chat_attachment(attachment_id: str, t: str = "",
                 f"{disposition}; filename*=UTF-8''{filename_q}",
             "Cache-Control": "private, max-age=86400",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy":
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         },
     )
 
@@ -1706,7 +1792,8 @@ def chat_attachment(attachment_id: str, t: str = "",
 @app.delete("/api/chat/attachment/{attachment_id}",
             dependencies=[Depends(rate_limit)])
 def chat_attachment_delete(attachment_id: str,
-                           who: str = Depends(require_session_or_api_key)):
+                           who: str = Depends(require_session)):
+    # 삭제는 주인 세션으로만 한다 (공용 키로는 지울 수 없다).
     if not attachments_store.delete(attachment_id):
         raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
     return {"ok": True}
@@ -1753,11 +1840,12 @@ def chat_agenda_status(body: AgendaStatusIn,
 
 @app.post("/api/chat/agenda/delete", dependencies=[Depends(rate_limit)])
 def chat_agenda_delete(body: AgendaDeleteIn,
-                       who: str = Depends(require_session_or_api_key)):
+                       who: str = Depends(require_session)):
     """안건을 목록에서만 지운다(soft delete).
 
     안건 레코드와 그 대화 메시지는 서버에 그대로 보존하고,
     hidden 플래그로 목록 표시에서만 숨긴다.
+    되돌리는 경로가 없으므로 주인 세션으로만 한다 (공용 키로는 숨길 수 없다).
     """
     with store.lock:
         agenda = find_agenda(body.id)

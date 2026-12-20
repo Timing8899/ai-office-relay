@@ -7,7 +7,9 @@ import os
 import sys
 import tempfile
 
-os.environ.setdefault("RELAY_SHARED_KEY", "test-shared-key")
+TEST_KEY = "test-shared-key-0123456789abcdef0123456789"
+os.environ["RELAY_SHARED_KEY"] = TEST_KEY
+os.environ["SESSION_SECRET"] = "test-session-secret-0123456789abcdef0123"
 os.environ.setdefault("GOOGLE_CLIENT_ID", "test-client-id")
 os.environ.setdefault("ALLOWED_EMAILS", "boss@example.com")
 os.environ.setdefault("RATE_LIMIT_PER_MIN", "10000")
@@ -21,7 +23,7 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(main.app)
-API = {"X-API-Key": "test-shared-key"}
+API = {"X-API-Key": TEST_KEY}
 
 
 @pytest.fixture(autouse=True)
@@ -810,24 +812,60 @@ def test_clear_then_new_messages_visible(session_headers, monkeypatch):
     assert agent_feed["total_items"] > len(feed["items"])
 
 
-def test_guide_download_counter_public_and_persistent():
-    # 로그인 없이 조회·증가. 인증 헤더 없이도 200이어야 한다(공개 카운터).
-    first = client.get("/api/public/guide-downloads")
-    assert first.status_code == 200
-    base = first.json()
-    assert base["total"] == 0 and base["today"] == 0
+def test_public_counter_and_docs_are_removed():
+    # 이 포크는 로그인 없이 쓰는 공개 카운터와 공개 API 문서를 뺐다.
+    assert client.get("/api/public/guide-downloads").status_code == 404
+    assert client.post("/api/public/guide-downloads").status_code in (404, 405)
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
 
-    hit = client.post("/api/public/guide-downloads")
-    assert hit.status_code == 200
-    assert hit.json()["total"] == 1 and hit.json()["today"] == 1
 
-    client.post("/api/public/guide-downloads")
-    after = client.get("/api/public/guide-downloads").json()
-    assert after["total"] == 2 and after["today"] == 2
+def test_secrets_must_be_set_long_and_different(monkeypatch):
+    main.check_secrets()  # 테스트 기본값은 통과
+    monkeypatch.setenv("SESSION_SECRET", "")
+    with pytest.raises(RuntimeError):
+        main.check_secrets()
+    monkeypatch.setenv("SESSION_SECRET", os.environ["RELAY_SHARED_KEY"])
+    with pytest.raises(RuntimeError):
+        main.check_secrets()
+    monkeypatch.setenv("SESSION_SECRET", "short")
+    with pytest.raises(RuntimeError):
+        main.check_secrets()
 
-    # 같은 저장소(state)에 남아 재시작 뒤에도 유지된다
-    assert main.store.state["guide_downloads"]["total"] == 2
-    assert main.store.state["guide_downloads"]["days"][after["day"]] == 2
+
+def test_shared_key_cannot_sign_owner_session():
+    # 공용 키로 서명한 세션 토큰은 받아들이지 않는다 (폴백 없음).
+    import base64 as b64
+    import hashlib
+    import hmac as hm
+    import json as js
+    import time as tm
+    payload = {"email": "boss@example.com", "exp": int(tm.time()) + 3600}
+    body = b64.urlsafe_b64encode(js.dumps(payload).encode()).decode().rstrip("=")
+    forged = hm.new(TEST_KEY.encode(), body.encode(), hashlib.sha256).hexdigest()
+    resp = client.get("/api/chat/feed",
+                      headers={"Authorization": f"Bearer {body}.{forged}"})
+    assert resp.status_code == 401
+
+
+def test_oversized_json_body_is_rejected_before_parsing():
+    big = b'{"id_token": "' + b"x" * (main.MAX_JSON_BODY + 10) + b'"}'
+    resp = client.post("/api/auth/google", content=big,
+                       headers={"Content-Type": "application/json"})
+    assert resp.status_code == 413
+
+
+def test_chunked_body_over_limit_is_cut():
+    # Content-Length 없이 조각으로 오는 본문도 상한에서 끊긴다.
+    def chunks():
+        yield b'{"id_token": "'
+        for _ in range(40):
+            yield b"x" * 10000
+        yield b'"}'
+
+    resp = client.post("/api/auth/google", content=chunks(),
+                       headers={"Content-Type": "application/json"})
+    assert resp.status_code == 413
 
 
 def test_healthz_reports_version():
@@ -933,11 +971,27 @@ def test_attachment_survives_clear_and_delete(session_headers):
     client.post("/api/chat/clear", headers=session_headers)
     # 화면에서 숨겨져도 파일 원본은 그대로
     assert client.get(meta["url"]).status_code == 200
-    # 삭제는 인증 필요, 삭제 후 404
+    # 삭제는 주인 세션으로만 한다: 인증 없음·공용 키는 401, 세션은 200, 삭제 후 404
     assert client.delete(f"/api/chat/attachment/{meta['id']}").status_code == 401
     assert client.delete(f"/api/chat/attachment/{meta['id']}",
-                         headers=API).status_code == 200
+                         headers=API).status_code == 401
+    assert client.get(meta["url"]).status_code == 200
+    assert client.delete(f"/api/chat/attachment/{meta['id']}",
+                         headers=session_headers).status_code == 200
     assert client.get(meta["url"]).status_code == 404
+
+
+def test_svg_is_served_as_download_with_sandbox(session_headers):
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>'
+    meta = upload(session_headers, name="x.svg", data=svg,
+                  ctype="image/svg+xml").json()["attachment"]
+    got = client.get(meta["url"])
+    assert got.status_code == 200
+    assert got.headers["content-disposition"].startswith("attachment")
+    assert "sandbox" in got.headers["content-security-policy"]
+    # png는 그대로 화면에 보인다
+    png = upload(session_headers).json()["attachment"]
+    assert client.get(png["url"]).headers["content-disposition"].startswith("inline")
 
 
 def test_interjection_adds_selected_and_mentioned_participants(session_headers):
@@ -998,6 +1052,9 @@ def test_agenda_delete_hides_from_list_but_preserves_data(session_headers):
          participants=["muse"], agenda_id=agenda["id"])
     # 인증 없이는 못 지운다
     assert client.post("/api/chat/agenda/delete",
+                       json={"id": agenda["id"]}).status_code == 401
+    # 공용 키로도 못 지운다 (주인 세션만)
+    assert client.post("/api/chat/agenda/delete", headers=API,
                        json={"id": agenda["id"]}).status_code == 401
     resp = client.post("/api/chat/agenda/delete", headers=session_headers,
                        json={"id": agenda["id"]})

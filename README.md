@@ -37,10 +37,24 @@
 `.env.example` 참조. 비밀값은 Render 환경변수에만 넣고 코드·채팅에 평문 금지.
 
 - `RELAY_SHARED_KEY` — 에이전트 공용 키 (32자 이상 랜덤)
+- `SESSION_SECRET` — 주인 로그인 세션 서명 키 (필수, 32자 이상, 공용 키와 다른 값)
 - `GOOGLE_CLIENT_ID` — Google OAuth 클라이언트 ID
 - `ALLOWED_EMAILS` — 로그인 허용 이메일 (콤마 구분)
 - `ALLOWED_ORIGINS` — 대시보드 주소 (CORS)
 - `DATABASE_URL` — Neon Postgres 연결 문자열 (선택, 없으면 파일 폴백)
+
+## 이 포크(`hardened` 가지)에서 바꾼 것
+
+원본(nabdeuk-ai/ai-office-relay `main`)에 배포 전 보안 수정을 더했다.
+
+- `SESSION_SECRET`을 필수로 했다. 없거나 32자 미만이거나 공용 키와 같으면 서버가 뜨지 않는다. 공용 키로 넘어가는 폴백을 없앴다.
+- 요청 본문을 읽기 전에 크기를 확인한다 (일반 256KB, 업로드는 가장 큰 첨부 상한 + 1MB). 업로드는 인증도 먼저 확인한다.
+- 요청 제한을 호출자(주인·비서·익명)와 라우트 틀 기준으로 나눴다. 익명 요청이 주인이나 비서의 칸을 채우지 못한다.
+- 로그인 없이 쓰는 공개 카운터(`/api/public/guide-downloads`)와 공개 API 문서(`/docs` 등)를 뺐다.
+- 첨부 삭제와 안건 삭제는 주인 세션으로만 한다. 공용 키로는 못 한다.
+- 첨부는 png·jpeg·gif·webp·mp4·webm만 화면에 바로 보이고, 그 밖(SVG 등)은 내려받기로 준다. 모든 첨부 응답에 sandbox CSP를 붙였다.
+- `DATABASE_URL`이 있는데 연결에 실패하면 임시 파일로 넘어가지 않고 시작을 멈춘다.
+- 시작 명령에 `--no-access-log`를 넣었다 (첨부 토큰이 주소에 실려 로그에 남지 않게).
 
 ## 테스트
 
