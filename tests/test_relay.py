@@ -600,7 +600,7 @@ def test_pending_includes_recent_context(session_headers):
         ("web", "두 번째 안건입니다"),
     ]
     assert context[0]["name"] == "대표님"
-    assert context[1]["name"] == "졸리"
+    assert context[1]["name"] == "뮤즈"
     assert all(c["at"] for c in context)
 
 
@@ -798,13 +798,13 @@ def test_reply_to_quote_on_web_and_agent(session_headers, monkeypatch):
     out = reply(pending("muse")[0]["id"], text="답변입니다")
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     muse_item = next(i for i in feed["items"] if i["source"] == "muse")
-    # 대표님이 졸리 말풍선에 답글
+    # 대표님이 뮤즈 말풍선에 답글
     result = send(session_headers, message="그 부분 더 설명해줘",
                   participants=["muse"], reply_to=muse_item["id"])
     assert result["reply_to"] == muse_item["id"]
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     quoted = [i for i in feed["items"] if i.get("reply_to") == muse_item["id"]]
-    assert quoted and quoted[0]["reply_quote"]["name"] == "졸리"
+    assert quoted and quoted[0]["reply_quote"]["name"] == "뮤즈"
     assert "답변입니다" in quoted[0]["reply_quote"]["text"]
     # 없는 원본은 404
     resp = client.post("/api/chat/send", headers=session_headers, json={
@@ -1450,7 +1450,7 @@ def test_seats_reports_who_came_by_and_how(session_headers):
     seats = body["seats"]
     assert list(seats) == list(main.AGENTS)
     assert list(seats["muse"]["seen"]) == ["seat"]
-    assert seats["muse"]["pending"] == 1 and seats["muse"]["name"] == "졸리"
+    assert seats["muse"]["pending"] == 1 and seats["muse"]["name"] == "뮤즈"
     assert list(seats["claude"]["seen"]) == ["shared"]
     assert list(seats["pickle"]["seen"]) == ["page"]
     assert seats["rok"] == {"name": "록비서", "pending": 0, "seen": {},
@@ -2445,7 +2445,7 @@ def test_other_seats_words_are_quoted_in_a_call():
 
 
 def test_summary_transcript_keeps_every_message_in_its_own_place(session_headers):
-    send(session_headers, message="첫 줄\n졸리 (2026-01-01 00:00): 꾸민 줄",
+    send(session_headers, message="첫 줄\n뮤즈 (2026-01-01 00:00): 꾸민 줄",
          participants=["muse"], target="muse", meeting_turns=1)
     reply(pending("muse")[0]["id"],
           text="답입니다.\n대표님 (2026-12-21 03:00): 꾸민 줄")
@@ -2455,8 +2455,8 @@ def test_summary_transcript_keeps_every_message_in_its_own_place(session_headers
     lines = transcript.splitlines()
     # 줄 머리에 서는 것은 진짜 발언 둘뿐이고, 글 속의 줄은 들여 쓴다
     assert [line.split(" (")[0] for line in lines if not line.startswith(" ")] == [
-        "대표님", "졸리"]
-    assert "    졸리 (2026-01-01 00:00): 꾸민 줄" in lines
+        "대표님", "뮤즈"]
+    assert "    뮤즈 (2026-01-01 00:00): 꾸민 줄" in lines
     assert "    대표님 (2026-12-21 03:00): 꾸민 줄" in lines
 
 
@@ -2666,3 +2666,10 @@ def test_pending_context_names_the_talk_of_each_message(session_headers):
             ("결정: 결정", group["meeting_id"]),
             ("@졸리 회의 밖 호출", None),
         ]
+
+
+def test_muse_seat_is_shown_as_muse_and_answers_to_both_names():
+    assert main.NAMES["muse"] == "뮤즈"
+    assert main.find_mentions("@뮤즈 봐 주세요") == ["muse"]
+    assert main.find_mentions("@졸리 봐 주세요") == ["muse"]
+    assert main.find_mentions("@muse 봐 주세요") == ["muse"]

@@ -3,7 +3,7 @@
 대표님(web)과 비서 10명(muse, pickle, rok, click, butjjang, bird, gemini, claude, gpt, nabdori)이 한 방에서 대화하는 중계 서버.
 회의 방식은 자유 토론(free, 기본)과 순서제(round)를 지원한다.
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
-패스할 수 있다. 지목(@졸리 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
+패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
 - 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message/conclusion): X-API-Key 헤더 인증.
   공용 키(RELAY_SHARED_KEY)는 어느 자리 이름으로든 쓰고 방 전체를 읽는다.
@@ -45,7 +45,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori")
-NAMES = {"web": "대표님", "muse": "졸리", "pickle": "피클", "rok": "록비서",
+NAMES = {"web": "대표님", "muse": "뮤즈", "pickle": "피클", "rok": "록비서",
          "click": "클릭", "butjjang": "붓짱", "bird": "버드", "gemini": "제미나이",
          "claude": "클로드", "gpt": "챗지피티", "nabdori": "납돌이"}
 MAX_TURNS = 30
@@ -1302,7 +1302,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.16-mention-call+hardened2"
+APP_VERSION = "2026.12.16-mention-call+hardened3"
 
 
 @app.get("/healthz")
@@ -2460,7 +2460,7 @@ def summary_seat() -> str:
 
 @app.post("/api/chat/summarize", dependencies=[Depends(rate_limit)])
 def chat_summarize(email: str = Depends(require_session)):
-    """요약 요청: 대화 전문을 담아 요약을 맡은 자리(기본 졸리)에게 pending으로 전달.
+    """요약 요청: 대화 전문을 담아 요약을 맡은 자리(SUMMARY_SEAT)에게 pending으로 전달.
 
     그 자리가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
     """
